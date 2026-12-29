@@ -5,12 +5,15 @@ import os
 import re
 from collections import deque
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from auth import COOKIE_NAME, SESSION_SECONDS, SessionStore, token_seed
 
 
 MODEL = "gemini-3.8-flash"
@@ -19,7 +22,8 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 PUBLIC_REQUESTS_PER_HOUR = 30
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {
-    "/": ("index.html", "text/html; charset=utf-8"),
+    "/login": ("login.html", "text/html; charset=utf-8"),
+    "/login.js": ("login.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
@@ -123,12 +127,23 @@ def analyze_image(data, mime):
 
 
 class PhotoServer(ThreadingHTTPServer):
-    def __init__(self, address, public_origin):
+    def __init__(self, address, public_origin, sessions):
         self.public_origin = public_origin
+        self.sessions = sessions
         self.upload_slots = BoundedSemaphore(2)
         self.model_calls = deque()
+        self.login_attempts = deque()
         self.quota_lock = Lock()
         super().__init__(address, Handler)
+
+    def reserve_login_attempt(self):
+        with self.quota_lock:
+            now = monotonic()
+            while self.login_attempts and self.login_attempts[0] <= now - 60:
+                self.login_attempts.popleft()
+            if len(self.login_attempts) >= 5:
+                raise AppError(429, "登录尝试过于频繁，请稍后再试。")
+            self.login_attempts.append(now)
 
     def reserve_model_call(self):
         with self.quota_lock:
@@ -141,19 +156,31 @@ class PhotoServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_content(self, status, content, content_type):
+    def send_content(self, status, content, content_type, headers=()):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(content)
 
-    def send_json(self, status, data):
-        self.send_content(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+    def send_json(self, status, data, headers=()):
+        self.send_content(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", headers)
+
+    def redirect(self, path):
+        self.send_content(HTTPStatus.SEE_OTHER, b"", "text/plain", [("Location", path)])
+
+    def has_session(self):
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE_NAME)
+        except CookieError:
+            return False
+        return cookie is not None and self.server.sessions.is_valid(cookie.value)
 
     def local_hosts(self):
         port = self.server.server_port
@@ -163,8 +190,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self.send_json(HTTPStatus.OK, {"status": "ok"})
             return
-        asset = STATIC_FILES.get(self.path)
-        if asset is None or (not self.server.public_origin and self.headers.get("Host") not in self.local_hosts()):
+        if not self.server.public_origin and self.headers.get("Host") not in self.local_hosts():
+            self.send_json(404, {"error": "页面不存在。"})
+            return
+        if self.path == "/":
+            if not self.has_session():
+                self.redirect("/login")
+                return
+            asset = ("index.html", "text/html; charset=utf-8")
+        else:
+            if self.path == "/login" and self.has_session():
+                self.redirect("/")
+                return
+            asset = STATIC_FILES.get(self.path)
+        if asset is None:
             self.send_json(404, {"error": "页面不存在。"})
             return
         filename, content_type = asset
@@ -172,15 +211,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            self.send_json(HTTPStatus.OK, self.process_upload())
+            if self.path not in ("/api/login", "/api/analyze"):
+                raise AppError(404, "接口不存在。")
+            if not self.valid_request_origin() or self.headers.get("X-Photo-Steward") != "1":
+                raise AppError(403, "请从应用页面提交请求。")
+            if self.path == "/api/login":
+                self.login()
+            elif not self.has_session():
+                raise AppError(401, "登录已失效，请重新登录。")
+            else:
+                self.send_json(HTTPStatus.OK, self.process_upload())
         except AppError as error:
             self.send_json(error.status, {"error": str(error)})
 
+    def login(self):
+        if self.headers.get("Content-Type") != "application/json":
+            raise AppError(415, "登录请求必须使用 JSON。")
+        size = self.body_size(256, "登录请求过大。")
+        try:
+            payload = json.loads(self.read_body(size))
+        except (UnicodeError, ValueError, RecursionError):
+            raise AppError(400, "无法读取登录请求。") from None
+        self.server.reserve_login_attempt()
+        code = payload.get("code") if isinstance(payload, dict) else None
+        session_id = self.server.sessions.issue(code)
+        if session_id is None:
+            raise AppError(401, "验证码错误、已过期或已使用，请输入当前验证码。")
+        cookie = f"{COOKIE_NAME}={session_id}; Path=/; Max-Age={SESSION_SECONDS}; SameSite=Strict"
+        if self.server.public_origin:
+            cookie += "; Secure"
+        self.send_json(HTTPStatus.OK, {"ok": True}, [("Set-Cookie", cookie)])
+
     def process_upload(self):
-        if self.path != "/api/analyze":
-            raise AppError(404, "接口不存在。")
-        if not self.valid_upload_origin() or self.headers.get("X-Photo-Steward") != "1":
-            raise AppError(403, "请从应用页面提交图片。")
         if not self.server.public_origin:
             return self.read_and_analyze()
         if not self.server.upload_slots.acquire(blocking=False):
@@ -190,32 +252,40 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.upload_slots.release()
 
-    def valid_upload_origin(self):
+    def valid_request_origin(self):
         origin = self.headers.get("Origin")
         if self.server.public_origin:
             return origin == self.server.public_origin
         host = self.headers.get("Host")
         return host in self.local_hosts() and origin in (None, f"http://{host}")
 
-    def read_and_analyze(self):
+    def body_size(self, maximum, size_error):
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise AppError(400, "无效的上传大小。") from None
         if size <= 0:
-            raise AppError(400, "请选择一张图片。")
-        if size > MAX_IMAGE_BYTES:
-            raise AppError(413, "图片超过 8 MB，请缩小后重试。")
-        mime = self.headers.get("Content-Type")
-        if mime not in EXTENSIONS:
-            raise AppError(415, "请选择 JPEG、PNG 或 WebP 图片。")
+            raise AppError(400, "请求内容为空。")
+        if size > maximum:
+            raise AppError(413, size_error)
+        return size
+
+    def read_body(self, size):
         self.connection.settimeout(15)
         try:
             data = self.rfile.read(size)
         except TimeoutError:
-            raise AppError(408, "图片上传超时，请重试。") from None
+            raise AppError(408, "请求上传超时，请重试。") from None
         if len(data) != size:
-            raise AppError(400, "图片上传不完整，请重试。")
+            raise AppError(400, "请求内容不完整，请重试。")
+        return data
+
+    def read_and_analyze(self):
+        size = self.body_size(MAX_IMAGE_BYTES, "图片超过 8 MB，请缩小后重试。")
+        mime = self.headers.get("Content-Type")
+        if mime not in EXTENSIONS:
+            raise AppError(415, "请选择 JPEG、PNG 或 WebP 图片。")
+        data = self.read_body(size)
         if mime != image_type(data):
             raise AppError(415, "图片内容与文件格式不一致，请重新选择。")
         if self.server.public_origin:
@@ -231,7 +301,13 @@ if __name__ == "__main__":
     public_origin = os.getenv("PHOTO_STEWARD_PUBLIC_ORIGIN", "").strip().rstrip("/")
     if public_origin and not re.fullmatch(r"https://[a-z0-9-]+\.ai-builders\.space", public_origin):
         parser.error("PHOTO_STEWARD_PUBLIC_ORIGIN 必须是 AI Builders 分配的 HTTPS 站点地址。")
-    with PhotoServer((args.host, args.port), public_origin) as server:
+    seed = token_seed()
+    if not seed:
+        parser.error("请先设置 AI_BUILDER_TOKEN，再启动服务。")
+    default_state = Path(__file__).resolve().parent / ".photo-steward"
+    state_dir = Path(os.getenv("PHOTO_STEWARD_STATE_DIR") or default_state)
+    sessions = SessionStore(state_dir, seed)
+    with PhotoServer((args.host, args.port), public_origin, sessions) as server:
         print(f"AI 视觉看图管家 http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

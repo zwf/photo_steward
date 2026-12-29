@@ -13,6 +13,19 @@ let selection;
 let previewUrl;
 let activeRequest;
 
+function goToLogin() {
+  activeRequest?.abort();
+  activeRequest = undefined;
+  const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+  document.cookie = `photo_steward_session=; Path=/; Max-Age=0; SameSite=Strict${secure}`;
+  window.location.replace('/login');
+}
+
+document.querySelector('#logout').addEventListener('click', goToLogin);
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) window.location.reload();
+});
+
 function showStatus(message, kind = '') {
   result.hidden = true;
   status.hidden = false;
@@ -97,6 +110,11 @@ analyze.addEventListener('click', async () => {
       body: selection,
       signal: controller.signal,
     });
+    if (activeRequest !== controller) return;
+    if (response.status === 401) {
+      goToLogin();
+      return;
+    }
     const data = await response.json();
     if (activeRequest !== controller) return;
     if (response.ok) showResult(data);

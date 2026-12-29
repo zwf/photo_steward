@@ -3,6 +3,7 @@
 !.env.example
 .mcp.json
 .venv/
+.photo-steward/
 __pycache__/
 *.py[cod]
 .DS_Store

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · AI 视觉看图管家</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <main class="login-layout">
+    <section class="panel login-panel" aria-labelledby="login-heading">
+      <div class="mark" aria-hidden="true">◈</div>
+      <h1 id="login-heading">登录看图管家</h1>
+      <p class="login-help" id="login-help">输入当前的六位 TOTP 验证码。登录状态保留 24 小时。</p>
+      <form id="login-form" action="/api/login" method="post">
+        <label for="code">验证码</label>
+        <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]{6}" maxlength="6" aria-describedby="login-help" required>
+        <button class="primary" type="submit">登录</button>
+        <p id="login-status" class="login-status" role="status" hidden></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
