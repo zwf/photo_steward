@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 视觉看图管家</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="intro">
+      <div class="mark" aria-hidden="true">◈</div>
+      <h1>AI 视觉看图管家</h1>
+      <p>读懂图片中的信息，为它整理标签和文件名。</p>
+    </header>
+
+    <div class="panels">
+      <section class="panel" aria-labelledby="upload-heading">
+        <h2 id="upload-heading">上传图片</h2>
+        <input id="file" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        <button id="dropzone" class="dropzone" type="button" aria-label="选择或拖入一张图片">
+          <span id="drop-hint" class="drop-hint">
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <strong>点击选择或拖入图片</strong>
+            <small>JPEG、PNG、WebP · 最大 8 MB</small>
+          </span>
+          <img id="preview" alt="所选图片预览" hidden>
+        </button>
+        <p id="file-name" class="file-name" hidden></p>
+        <button id="analyze" class="primary" type="button" disabled>开始分析</button>
+        <p class="privacy">点击分析后，图片会发送给 AI Builders。应用不会保存上传的图片。</p>
+      </section>
+
+      <section class="panel results" aria-labelledby="result-heading">
+        <h2 id="result-heading">分析结果</h2>
+        <div id="status" class="status" role="status">选择图片并开始分析后，结果会显示在这里。</div>
+        <div id="result" hidden>
+          <dl>
+            <dt>图片类别</dt>
+            <dd id="category" class="category"></dd>
+            <dt>核心文字摘要</dt>
+            <dd id="summary"></dd>
+            <dt>结构化标签</dt>
+            <dd><ul id="tags" class="tags"></ul></dd>
+            <dt>文件重命名建议</dt>
+            <dd class="filename-box">
+              <code id="suggestion"></code>
+              <button id="copy" type="button">复制</button>
+            </dd>
+          </dl>
+          <p id="copy-status" class="copy-status" role="status"></p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
